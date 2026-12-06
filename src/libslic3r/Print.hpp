@@ -340,6 +340,8 @@ public:
     // This transformation is used to calculate VolumeExtents.
     Transform3d                                 trafo_bboxes;
     std::vector<ObjectID>                       cached_volume_ids;
+    // Bounding boxes include possible downward overhang extensions.
+    bool                                        conical_overhang_extents { false };
 
     // Per-part gradient: the slot_per_part_enabled bit vector that produced these regions.
     // Print::apply compares it against the current one to detect a change that PrintRegionConfig
@@ -741,6 +743,7 @@ private:
     // object id
     size_t               m_id{0};
     void apply_conical_overhang();
+    void apply_conical_overhang_destination_regions();
 
  public:
     //BBS: When printing multi-material objects, this settings will make slicer to clip the overlapping object parts one by the other.

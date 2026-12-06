@@ -267,6 +267,16 @@ static std::vector<VolumeSlices> slice_volumes_inner(
                 out.pop_back();
         }
 
+    // A conservative projected extent may register a volume in a range with no
+    // actual slice plane. Region mapping still requires an entry for that ID.
+    for (const auto &range : layer_ranges)
+        for (const auto &node : range.volume_regions) {
+            const ObjectID id = node.model_volume->id();
+            auto it = lower_bound_by_predicate(out.begin(), out.end(),
+                [id](const VolumeSlices &v) { return v.volume_id < id; });
+            if (it == out.end() || it->volume_id != id)
+                out.insert(it, VolumeSlices{ id, std::vector<ExPolygons>(zs.size()) });
+        }
     return out;
 }
 
@@ -1590,6 +1600,15 @@ void PrintObject::slice_volumes()
 }
 
 void PrintObject::apply_conical_overhang() {
+    if (m_shared_regions->conical_overhang_extents) {
+        this->apply_conical_overhang_destination_regions();
+        return;
+    }
+    if (std::none_of(m_shared_regions->all_regions.begin(), m_shared_regions->all_regions.end(),
+            [](const auto &r) { return r->config().make_overhang_printable.value; }))
+        return;
+    // Legacy path for belt/axis-remapped slicing; its coordinate frame requires
+    // separate projected-region handling.
     BOOST_LOG_TRIVIAL(info) << "Make overhang printable...";
 
     if (m_layers.empty()) {
@@ -1704,6 +1723,227 @@ void PrintObject::apply_conical_overhang() {
         }
         //layer->export_region_slices_to_svg_debug("layer_after_conical_overhang");
     }
+}
+
+void PrintObject::apply_conical_overhang_destination_regions() {
+    if (m_layers.size() < 2 ||
+        std::none_of(m_shared_regions->all_regions.begin(), m_shared_regions->all_regions.end(),
+            [](const auto &r) { return r->config().make_overhang_printable.value; }))
+        return;
+
+    const double conical_overhang_angle = this->config().make_overhang_printable_angle;
+    if (conical_overhang_angle == 90.0)
+        return;
+    BOOST_LOG_TRIVIAL(info) << "Make overhang printable (destination-region assignment)...";
+    const double tan_angle = tan(conical_overhang_angle * M_PI / 180.);
+    const double max_hole_area = this->config().make_overhang_printable_hole_size;
+    const coordf_t scaled_max_hole_area = float(scale_(scale_(max_hole_area)));
+
+    // These are the original, unsegmented volume slices saved by slice_volumes().
+    // Do not change them: brim grouping and other consumers need the originals.
+    const ExPolygons empty;
+    const auto raw_slice = [&](ObjectID id, size_t layer_idx) -> const ExPolygons & {
+        auto it = lower_bound_by_predicate(firstLayerObjSliceByVolume.begin(), firstLayerObjSliceByVolume.end(),
+            [id](const VolumeSlices &v) { return v.volume_id < id; });
+        return it != firstLayerObjSliceByVolume.end() && it->volume_id == id && layer_idx < it->slices.size()
+            ? it->slices[layer_idx] : empty;
+    };
+    const auto &volumes = this->model_object()->volumes;
+    std::vector<const ModelVolume *> parts;
+    for (const ModelVolume *v : volumes)
+        if (v->is_model_part())
+            parts.push_back(v);
+
+    // Keep ownership of generated polygons for the next downward iteration.
+    // Region IDs cannot encode ownership: several model parts may share a region.
+    std::vector<ExPolygons> generated(parts.size());
+    const size_t no_part = parts.size();
+    size_t unresolved_layers = 0;
+    for (size_t idx = m_layers.size() - 1; idx > 0; --idx) {
+        m_print->throw_if_canceled();
+        Layer *layer = m_layers[idx - 1];
+        Layer *upper_layer = m_layers[idx];
+        auto upper_generated = std::move(generated);
+        generated = std::vector<ExPolygons>(parts.size());
+        if (upper_layer->empty() || layer->empty())
+            continue;
+
+        // Keep the original empty-layer guard, but do not infer destination
+        // eligibility from the materials that happen to exist there already.
+        // A modifier may enable corrections in a currently empty XY pocket.
+        // Evaluate the destination flag on each new polygon's final region.
+
+        // Use the distance between actual slicing planes, not the global nominal
+        // layer height. This also handles variable-height and ZAA layers.
+        const double dz = upper_layer->slice_z - layer->slice_z;
+        if (dz <= 0.)
+            continue;
+        const coordf_t scaled_max_dist_from_lower_layer = -float(scale_(tan_angle * dz));
+
+        // Merge the upper layer because we want to offset the entire layer uniformly, otherwise
+        // the model could break at the region boundary.
+        auto upper_poly = upper_layer->merged(float(SCALED_EPSILON));
+        upper_poly = union_ex(upper_poly);
+
+        // Merge layer for the same reason
+        auto current_poly = layer->merged(float(SCALED_EPSILON));
+        current_poly = union_ex(current_poly);
+
+        // Avoid closing up of recessed holes in the base of a model.
+        // Detects when a hole is completely covered by the layer above and removes the hole from the layer above before
+        // adding it in.
+        // This should have no effect any time a hole in a layer interacts with any polygon in the layer above
+        if (scaled_max_hole_area > 0.0) {
+
+            // Now go through all the holes in the current layer and check if they intersect anything in the layer above
+            // If not, then they're the top of a hole and should be cut from the layer above before the union
+            for (auto layer_polygon : current_poly) {
+                for (auto hole : layer_polygon.holes) {
+                    if (std::abs(hole.area()) < scaled_max_hole_area) {
+                        ExPolygon hole_poly(hole);
+                        auto hole_with_above = intersection_ex(upper_poly, hole_poly);
+                        if (!hole_with_above.empty()) {
+                            // The hole had some intersection with the above layer, check if it's a complete overlap
+                            auto hole_difference = xor_ex(hole_with_above, hole_poly);
+                            if (hole_difference.empty()) {
+                                // The layer above completely cover it, remove it from the layer above
+                                upper_poly = diff_ex(upper_poly, hole_poly);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Geometry is still calculated from the complete upper layer, preserving
+        // the existing conical offset and recessed-hole protection above.
+        upper_poly = offset_ex(upper_poly, scaled_max_dist_from_lower_layer);
+        ExPolygons enabled_upper, occupied;
+        for (const LayerRegion *r : upper_layer->m_regions)
+            if (r->region().config().make_overhang_printable)
+                append(enabled_upper, to_expolygons(r->slices.surfaces));
+        if (enabled_upper.empty())
+            continue;
+        for (const LayerRegion *r : layer->m_regions)
+            append(occupied, to_expolygons(r->slices.surfaces));
+        occupied = union_ex(occupied);
+
+        // Never transfer any already occupied point to another print region.
+        // The closing used for the geometry calculation avoids microscopic seam
+        // repairs, while the exact union also protects existing material islands.
+        auto missing = diff_ex(intersection_ex(upper_poly, union_ex(enabled_upper)), current_poly);
+        missing = diff_ex(missing, occupied);
+        if (missing.empty())
+            continue;
+
+        // Explicit negative volumes are intentional voids. Do not repair into
+        // them, even if they would otherwise be allowed by the hole-area rule.
+        for (const ModelVolume *v : volumes)
+            if (v->is_negative_volume())
+                missing = diff_ex(missing, raw_slice(v->id(), idx - 1));
+        if (missing.empty())
+            continue;
+
+        // Attribute each missing polygon to the source MODEL_PART, not to an
+        // upper-layer modifier region. Like slices_to_regions(), later model
+        // parts take precedence at an overlap. Previously generated polygons
+        // retain their original part even when traversing a different Z band.
+        std::vector<ExPolygons> by_part(parts.size());
+        for (size_t j = parts.size(); j-- > 0 && !missing.empty();) {
+            by_part[j] = intersection_ex(missing, upper_generated[j]);
+            if (!by_part[j].empty())
+                missing = diff_ex(missing, by_part[j]);
+        }
+        for (size_t j = parts.size(); j-- > 0 && !missing.empty();) {
+            auto owner = intersection_ex(missing, raw_slice(parts[j]->id(), idx));
+            // With intentional overlapping parts, ownership is ambiguous.
+            // Avoid guessing which region should receive the correction.
+            if (!clip_multipart_objects)
+                for (size_t k = 0; k < parts.size() && !owner.empty(); ++k)
+                    if (k != j)
+                        owner = diff_ex(owner, raw_slice(parts[k]->id(), idx));
+            if (!owner.empty()) {
+                missing = diff_ex(missing, owner);
+                append(by_part[j], std::move(owner));
+            }
+        }
+
+        // Use the same half-open Z range and precomputed PrintRegion configs as
+        // normal slicing. In particular, never infer a region from filament
+        // numbers (virtual filaments and per-feature overrides are valid).
+        const auto &ranges = m_shared_regions->layer_ranges;
+        const float z = float(layer->slice_z);
+        const auto range = std::find_if(ranges.begin(), ranges.end(), [z](const auto &r) {
+            return r.layer_height_range.first <= z && z < r.layer_height_range.second;
+        });
+        if (range == ranges.end()) {
+            ++unresolved_layers;
+            continue;
+        }
+        const auto &nodes = range->volume_regions;
+        std::vector<ExPolygons> pieces(nodes.size());
+        std::vector<size_t> owners(nodes.size(), no_part);
+
+        // Apply the original modifier-parent chain in its original ordering.
+        // Modifier masks are the *destination* layer's raw volume slices, not
+        // the modifier's intersection with the original model geometry.
+        for (size_t n = 0; n < nodes.size(); ++n) {
+            const auto &node = nodes[n];
+            if (node.model_volume->is_model_part()) {
+                const auto part = std::find(parts.begin(), parts.end(), node.model_volume);
+                if (part != parts.end()) {
+                    const size_t j = size_t(part - parts.begin());
+                    pieces[n] = std::move(by_part[j]);
+                    by_part[j].clear();
+                    owners[n] = j;
+                }
+            } else if (node.model_volume->is_modifier()) {
+                assert(node.parent >= 0 && size_t(node.parent) < n);
+                const size_t parent = size_t(node.parent);
+                owners[n] = owners[parent];
+                if (!pieces[parent].empty()) {
+                    const auto &mask = raw_slice(node.model_volume->id(), idx - 1);
+                    pieces[n] = intersection_ex(pieces[parent], mask);
+                    pieces[parent] = diff_ex(pieces[parent], mask);
+                }
+            }
+        }
+
+        // An unexpected lack of provenance or region metadata must not silently
+        // bring back upper-layer colors. Leave those areas uncorrected and log.
+        if (!missing.empty() || std::any_of(by_part.begin(), by_part.end(),
+                [](const ExPolygons &p) { return !p.empty(); }))
+            ++unresolved_layers;
+
+        std::vector<ExPolygons> additions(layer->m_regions.size());
+        for (size_t n = 0; n < nodes.size(); ++n) {
+            if (pieces[n].empty() || owners[n] == no_part || nodes[n].region == nullptr ||
+                !nodes[n].region->config().make_overhang_printable)
+                continue;
+            const size_t region_id = size_t(nodes[n].region->print_object_region_id());
+            if (region_id >= additions.size()) {
+                ++unresolved_layers;
+                continue;
+            }
+            // Protect original regions and any already assigned additions even
+            // if integer polygon clipping introduced a rounding overlap.
+            auto add = diff_ex(pieces[n], occupied);
+            if (add.empty())
+                continue;
+            occupied = union_ex(occupied, add);
+            append(generated[owners[n]], add);
+            append(additions[region_id], std::move(add));
+        }
+        for (size_t region_id = 0; region_id < additions.size(); ++region_id) {
+            if (additions[region_id].empty())
+                continue;
+            auto &slices = layer->m_regions[region_id]->slices;
+            slices.set(union_ex(to_expolygons(slices.surfaces), additions[region_id]), stInternal);
+        }
+    }
+    if (unresolved_layers != 0)
+        BOOST_LOG_TRIVIAL(warning) << "Make overhang printable: unassigned correction polygons on "
+            << unresolved_layers << " layer/region cases (not added; no upper-region fallback)";
 }
 
 //BBS: this function is used to offset contour and holes of expolygons seperately by different value

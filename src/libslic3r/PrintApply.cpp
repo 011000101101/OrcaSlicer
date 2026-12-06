@@ -1045,6 +1045,52 @@ void update_volume_bboxes(
             cached_volume_ids.emplace_back(v->id());
 }
 
+// A support cone can extend a part into a Z range in which its original mesh
+// has no triangles, and into a modifier outside that part's local slab bbox.
+// Register those possible part/modifier configurations before region IDs are
+// allocated. These are conservative metadata bounds only: no mesh is changed.
+// Work downward so a range sees the XY extents of the part in that range and
+// all higher ranges, without reserving unrelated ranges above the part.
+static void reserve_conical_overhang_extents(
+    std::vector<PrintObjectRegions::LayerRangeRegions> &ranges,
+    const ModelVolumePtrs &model_volumes)
+{
+    for (const ModelVolume *part : model_volumes) {
+        if (!part->is_model_part())
+            continue;
+        PrintObjectRegions::BoundingBox above;
+        bool have_above = false;
+        for (auto range = ranges.rbegin(); range != ranges.rend(); ++range) {
+            auto &volumes = range->volumes;
+            auto it = lower_bound_by_predicate(volumes.begin(), volumes.end(),
+                [part](const PrintObjectRegions::VolumeExtents &v) {
+                    return v.volume_id < part->id();
+                });
+            const bool found = it != volumes.end() && it->volume_id == part->id();
+            if (found) {
+                if (have_above)
+                    above.extend(it->bbox);
+                else {
+                    above = it->bbox;
+                    have_above = true;
+                }
+            }
+            if (!have_above)
+                continue;
+            auto projected = above;
+            projected.min().z() = std::min(projected.min().z(),
+                float(std::max(0.0, double(range->layer_height_range.first)) - EPSILON));
+            // The final range may end at DBL_MAX: clamp in double first.
+            projected.max().z() = float(std::min(double(projected.max().z()),
+                range->layer_height_range.second + EPSILON));
+            if (found)
+                it->bbox = projected;
+            else
+                volumes.insert(it, { part->id(), projected });
+        }
+    }
+}
+
 // Either a fresh PrintObject, or PrintObject regions were invalidated (merged, split).
 // Generate PrintRegions from scratch.
 static PrintObjectRegions* generate_print_object_regions(
@@ -1058,6 +1104,7 @@ static PrintObjectRegions* generate_print_object_regions(
     const std::vector<unsigned int>             &painting_extruders,
     std::vector<int>                            &variant_index,
     const bool                                   has_painted_fuzzy_skin,
+    const bool                                   conical_overhang_extents,
     // Per-part gradient: slot_per_part_enabled[s-1] is true when mixed slot s has
     // filament_mixed_gradient_per_part on. Empty / all-false preserves legacy behavior.
     const std::vector<bool>                     &slot_per_part_enabled = {})
@@ -1098,7 +1145,13 @@ static PrintObjectRegions* generate_print_object_regions(
     }
 
     const bool is_mm_painted = num_extruders > 1 && std::any_of(model_volumes.cbegin(), model_volumes.cend(), [](const ModelVolume *mv) { return mv->is_mm_painted(); });
+    // Never reuse projected bounds as if they were measured mesh bounds.
+    if (out->conical_overhang_extents || conical_overhang_extents)
+        out->cached_volume_ids.clear();
     update_volume_bboxes(layer_ranges_regions, out->cached_volume_ids, model_volumes, out->trafo_bboxes, is_mm_painted ? 0.f : std::max(0.f, xy_contour_compensation));
+    out->conical_overhang_extents = conical_overhang_extents;
+    if (conical_overhang_extents)
+        reserve_conical_overhang_extents(layer_ranges_regions, model_volumes);
 
     std::vector<PrintRegion*> region_set;
     // Look up or create a PrintRegion. The optional volume_tag, when valid (non-zero ObjectID),
@@ -2125,6 +2178,24 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         auto                it_print_object_end  = it_print_object;
         PrintObject        &print_object         = *(*it_print_object);
         const ModelObject  &model_object         = *print_object.model_object();
+        // Bbox and slice Z frames agree for the ordinary Cartesian workflow.
+        // Keep the existing implementation for belt/axis-remapped slicing.
+        const auto enables_conical = [](const DynamicPrintConfig &cfg) {
+            const ConfigOption *opt = cfg.option("make_overhang_printable");
+            return opt != nullptr && opt->getBool();
+        };
+        const bool conical_overhang_extents =
+            !m_config.belt_printer.value &&
+            m_config.gcode_remap_x.value == RemapAxis::PosX &&
+            m_config.gcode_remap_y.value == RemapAxis::PosY &&
+            m_config.gcode_remap_z.value == RemapAxis::PosZ &&
+            print_object.config().make_overhang_printable_angle.value != 90.0 &&
+            (m_default_region_config.make_overhang_printable.value ||
+             enables_conical(model_object.config.get()) ||
+             std::any_of(model_object.layer_config_ranges.begin(), model_object.layer_config_ranges.end(),
+                 [&enables_conical](const auto &range) { return enables_conical(range.second.get()); }) ||
+             std::any_of(model_object.volumes.begin(), model_object.volumes.end(),
+                 [&enables_conical](const ModelVolume *v) { return enables_conical(v->config.get()); }));
         ModelObjectStatus  &model_object_status  = const_cast<ModelObjectStatus&>(model_object_status_db.reuse(model_object));
         PrintObjectRegions *print_object_regions = model_object_status.print_object_regions;
         for (++ it_print_object_end; it_print_object_end != m_objects.end() && (*it_print_object)->model_object() == (*it_print_object_end)->model_object(); ++ it_print_object_end)
@@ -2161,7 +2232,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                     if ((*it)->m_shared_regions != nullptr)
                         update_apply_status((*it)->invalidate_all_steps());
             };
-            if (print_object_regions && ! trafos_differ_in_rotation_by_z_and_mirroring_by_xy_only(print_object_regions->trafo_bboxes, model_object_status.print_instances.front().trafo)) {
+            if (print_object_regions &&
+                (print_object_regions->conical_overhang_extents != conical_overhang_extents ||
+                 !trafos_differ_in_rotation_by_z_and_mirroring_by_xy_only(print_object_regions->trafo_bboxes, model_object_status.print_instances.front().trafo))) {
                 invalidate();
                 print_object_regions->clear();
                 model_object_status.print_object_regions_status = ModelObjectStatus::PrintObjectRegionsStatus::Invalid;
@@ -2197,6 +2270,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
         }
         if (print_object_regions == nullptr || model_object_status.print_object_regions_status != ModelObjectStatus::PrintObjectRegionsStatus::Valid) {
+            if (print_object_regions && print_object_regions->conical_overhang_extents != conical_overhang_extents)
+                print_object_regions->clear();
             // Layer ranges with their associated configurations. Remove overlaps between the ranges
             // and create the regions from scratch.
             // A belt printer slices in the rotated frame, which the ranges do not follow (see slices_to_regions()),
@@ -2212,6 +2287,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                 painting_extruders,
                 print_variant_index,
                 print_object.is_fuzzy_skin_painted(),
+                conical_overhang_extents,
                 slot_per_part_enabled);
         }
         for (auto it = it_print_object; it != it_print_object_end; ++it)
