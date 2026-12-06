@@ -9378,7 +9378,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         }
                         int size = extruderIds.size() == 0 ? 0 : *(extruderIds.rbegin());
 
-                        int filament_size = sidebar->combos_filament().size();
+			int filament_size = wxGetApp().preset_bundle->filament_presets.size();
                         while (filament_size < MAXIMUM_EXTRUDER_NUMBER && filament_size < size) {
                             int         filament_count = filament_size + 1;
                             wxColour    new_col        = Plater::get_next_color_for_filament();
