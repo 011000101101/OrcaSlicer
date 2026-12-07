@@ -1994,7 +1994,6 @@ StringObjectException Print::validate_wipe_tower_layering() const
     };
 
     const SlicingParameters &slicing_params0 = m_objects.front()->slicing_parameters();
-    size_t                  tallest_object_idx = 0;
     for (size_t i = 1; i < m_objects.size(); ++ i) {
         const PrintObject       *object         = m_objects[i];
         const SlicingParameters &slicing_params = object->slicing_parameters();
@@ -2011,39 +2010,39 @@ StringObjectException Print::validate_wipe_tower_layering() const
 #endif
         if (!equal_layering(slicing_params, slicing_params0))
             return  { L("A prime tower requires that all objects are sliced with the same layer height."), object };
-        if (has_custom_layering) {
-            auto &lh         = layer_height_profile(i);
-            auto &lh_tallest = layer_height_profile(tallest_object_idx);
-            if (*(lh.end() - 2) > *(lh_tallest.end() - 2))
-                tallest_object_idx = i;
-        }
     }
 
-    // BBS: remove obsolete logics and _L()
     if (has_custom_layering) {
-        std::vector<std::vector<coordf_t>> layer_z_series;
-        layer_z_series.assign(m_objects.size(), std::vector<coordf_t>());
-
-        for (size_t idx_object = 0; idx_object < m_objects.size(); ++idx_object) {
-            layer_z_series[idx_object] = generate_object_layers(m_objects[idx_object]->slicing_parameters(), layer_height_profile(idx_object), m_objects[idx_object]->config().precise_z_height.value);
+        // Profiles are clipped at each object's height and can contain different
+        // knots for the same actual layering. Compare the generated low/high
+        // boundaries instead, using the same generator as object slicing.
+        // A shorter object may stop after any complete layer of the common grid.
+        std::vector<std::vector<coordf_t>> layer_z_series(m_objects.size());
+        size_t longest = 0;
+        for (size_t idx = 0; idx < m_objects.size(); ++idx) {
+            const PrintObject *object = m_objects[idx];
+            auto &layers = layer_z_series[idx];
+            layers = generate_object_layers(object->slicing_parameters(),
+                layer_height_profile(idx), object->config().precise_z_height.value);
+            if (layers.empty() || layers.size() % 2 != 0)
+                return {L("The prime tower is only supported if all objects have the same variable layer height."), object};
+            if (layers.size() > layer_z_series[longest].size())
+                longest = idx;
         }
-
-        for (size_t idx_object = 0; idx_object < m_objects.size(); ++idx_object) {
-            if (idx_object == tallest_object_idx) continue;
-            // Check that the layer height profiles are equal. This will happen when one object is
-            // a copy of another, or when a layer height modifier is used the same way on both objects.
-            // The latter case might create a floating point inaccuracy mismatch, so compare
-            // element-wise using an epsilon check.
-            size_t         i   = 0;
-            const coordf_t eps = 0.5 * EPSILON; // layers closer than EPSILON will be merged later. Let's make
-            // this check a bit more sensitive to make sure we never consider two different layers as one.
-            while (i < layer_height_profiles[idx_object].size() && i < layer_height_profiles[tallest_object_idx].size()) {
-                // BBS: remove the break condition, because a variable layer height object and a new object will not be checked when slicing
-                //if (i % 2 == 0 && layer_height_profiles[tallest_object_idx][i] > layer_height_profiles[idx_object][layer_height_profiles[idx_object].size() - 2])
-                //    break;
-                if (std::abs(layer_height_profiles[idx_object][i] - layer_height_profiles[tallest_object_idx][i]) > eps)
-                    return {L("The prime tower is only supported if all objects have the same variable layer height.")};
-                ++i;
+        const auto &reference = layer_z_series[longest];
+        const coordf_t eps = 0.5 * EPSILON;
+        for (size_t idx = 0; idx < layer_z_series.size(); ++idx) {
+            const auto &layers = layer_z_series[idx];
+            // Compare both ends of each layer, not just print Z or layer count.
+            // This also rejects a final layer shifted by Precise Z height.
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (!(std::abs(layers[i] - reference[i]) <= eps)) {
+                    BOOST_LOG_TRIVIAL(warning) << "Prime tower layer mismatch: object "
+                        << m_objects[idx]->model_object()->name << ", layer " << (i / 2 + 1)
+                        << ", boundary " << (i % 2 == 0 ? "low" : "high")
+                        << ": " << layers[i] << " vs " << reference[i];
+                    return {L("The prime tower is only supported if all objects have the same variable layer height."), m_objects[idx]};
+                }
             }
         }
     }
