@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "BoundingBox.hpp"
+#include "BridgeDetector.hpp"
 #include "ClipperUtils.hpp"
 #include "ElephantFootCompensation.hpp"
 #include "ExPolygon.hpp"
@@ -1599,6 +1600,42 @@ void PrintObject::slice_volumes()
     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - make_slices in parallel - end";
 }
 
+// Use the original slices for bridge anchors. Material added by the conical
+// pass cannot turn a neighboring unsupported shelf into a bridge candidate.
+static Polygons conical_bridge_exclusions(const Layer &upper, const ExPolygons &original_upper,
+    const ExPolygons &original_lower, const ExPolygons &proposed_fill, bool thick_bridges)
+{
+    if (proposed_fill.empty() || original_lower.empty())
+        return {};
+
+    coord_t width = 0;
+    for (const LayerRegion *region : upper.regions())
+        if (!region->slices.empty() && region->region().config().make_overhang_printable)
+            width = std::max(width, region->bridging_flow(frInfill, thick_bridges).scaled_width());
+    if (width <= 0)
+        return {};
+
+    const ExPolygons anchors = intersection_ex(original_upper, original_lower);
+    if (anchors.empty())
+        return {};
+
+    Polygons exclusions;
+    for (const ExPolygon &patch : diff_ex(original_upper, original_lower)) {
+        if (intersection_ex(ExPolygons{patch}, proposed_fill).empty())
+            continue;
+        BridgeDetector detector(patch, anchors, width);
+        if (!detector.detect_angle())
+            continue;
+
+        // Keep only covered portions of a patch. A small allowance at the
+        // coverage edge protects shallow curvature within the bridge bead.
+        const Polygons coverage = detector.coverage();
+        if (!coverage.empty())
+            append(exclusions, intersection(to_polygons(patch), offset(coverage, 0.25f * float(width))));
+    }
+    return union_(exclusions);
+}
+
 void PrintObject::apply_conical_overhang() {
     if (m_shared_regions->conical_overhang_extents) {
         this->apply_conical_overhang_destination_regions();
@@ -1634,10 +1671,12 @@ void PrintObject::apply_conical_overhang() {
     const coordf_t scaled_max_hole_area = float(scale_(scale_(max_hole_area)));
 
 
+    ExPolygons original_layer = m_layers.back()->merged(0.f);
     for (auto i = m_layers.rbegin() + 1; i != m_layers.rend(); ++i) {
         m_print->throw_if_canceled();
         Layer *layer = *i;
         Layer *upper_layer = layer->upper_layer;
+        const ExPolygons original_upper = std::exchange(original_layer, layer->merged(0.f));
 
         if (upper_layer->empty()) {
           continue;
@@ -1690,6 +1729,11 @@ void PrintObject::apply_conical_overhang() {
 
         // Now offset the upper layer to be added into current layer
         upper_poly = offset_ex(upper_poly, scaled_max_dist_from_lower_layer);
+        const Polygons protected_bridges = conical_bridge_exclusions(*upper_layer, original_upper,
+            original_layer, diff_ex(upper_poly, current_poly), m_config.thick_bridges.value);
+        if (!protected_bridges.empty())
+            upper_poly = diff_ex(upper_poly, protected_bridges);
+
 
         for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id) {
             // export_to_svg(debug_out_path("Surface-obj-%d-layer-%d-region-%d.svg", id().id, layer->id(), region_id).c_str(),
@@ -1759,10 +1803,12 @@ void PrintObject::apply_conical_overhang_destination_regions() {
     std::vector<ExPolygons> generated(parts.size());
     const size_t no_part = parts.size();
     size_t unresolved_layers = 0;
+    ExPolygons original_layer = m_layers.back()->merged(0.f);
     for (size_t idx = m_layers.size() - 1; idx > 0; --idx) {
         m_print->throw_if_canceled();
         Layer *layer = m_layers[idx - 1];
         Layer *upper_layer = m_layers[idx];
+        const ExPolygons original_upper = std::exchange(original_layer, layer->merged(0.f));
         auto upper_generated = std::move(generated);
         generated = std::vector<ExPolygons>(parts.size());
         if (upper_layer->empty() || layer->empty())
@@ -1841,6 +1887,13 @@ void PrintObject::apply_conical_overhang_destination_regions() {
         for (const ModelVolume *v : volumes)
             if (v->is_negative_volume())
                 missing = diff_ex(missing, raw_slice(v->id(), idx - 1));
+        if (missing.empty())
+            continue;
+
+        const Polygons protected_bridges = conical_bridge_exclusions(*upper_layer, original_upper,
+            original_layer, missing, m_config.thick_bridges.value);
+        if (!protected_bridges.empty())
+            missing = diff_ex(missing, protected_bridges);
         if (missing.empty())
             continue;
 
